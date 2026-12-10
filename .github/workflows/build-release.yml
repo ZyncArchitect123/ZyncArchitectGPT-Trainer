@@ -43,6 +43,19 @@ jobs:
     name: Preflight
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: Detect entry point
+        shell: bash
+        run: |
+          if [ -f "main.py" ]; then
+            echo "Entry point: main.py"
+          elif [ -f "gui.py" ]; then
+            echo "Entry point: gui.py (will be copied to main.py during build)"
+          else
+            echo "::error::Neither main.py nor gui.py found in repo root."
+            exit 1
+          fi
+
       - name: Print support matrix
         run: |
           {
@@ -87,18 +100,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify main.py exists
+      - name: Normalize entry point to main.py
         shell: bash
         run: |
-          if [ ! -f "main.py" ]; then
-            echo "::error::main.py not found in repo root. Rename gui.py to main.py or update the workflow."
+          # The workflow builds main.py. If the repo uses gui.py, copy it first.
+          if [ -f "main.py" ]; then
+            echo "main.py already present."
+          elif [ -f "gui.py" ]; then
+            cp gui.py main.py
+            echo "Copied gui.py -> main.py"
+          else
+            echo "::error::Neither main.py nor gui.py found in repo root."
             exit 1
           fi
+          ls -la main.py
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: 'pip'
+          # No cache: the repo may not ship requirements.txt / pyproject.toml,
+          # which makes cache: 'pip' fail with "No file matched".
 
       - name: Install Linux system deps
         if: matrix.platform == 'linux'
