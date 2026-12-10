@@ -1,0 +1,242 @@
+name: Build and Release (Multi-Platform, Multi-Arch)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. v1.0.0). Used as the Git tag and Release title.'
+        required: true
+        type: string
+      notes:
+        description: 'Release notes (Markdown). Shown on the GitHub Release page.'
+        required: false
+        type: string
+        default: |
+          ## What's new
+          - 
+
+          ## Supported builds
+          | Platform | Arch | File | How to run |
+          |---|---|---|---|
+          | Windows | x64 | `ZyncArchitect-Trainer-windows_x64.exe` | Double-click |
+          | Linux | x64 | `ZyncArchitect-Trainer-linux_x64.tar.gz` | Extract, `./main*` |
+          | Linux | arm64 | `ZyncArchitect-Trainer-linux_arm64.tar.gz` | Extract, `./main*` |
+          | macOS | x64 | `ZyncArchitect-Trainer-macos_x64.tar.gz` | Extract, `./main*` |
+          | macOS | arm64 | `ZyncArchitect-Trainer-macos_arm64.tar.gz` | Extract, `./main*` |
+
+          ## Source code
+          - `ZyncArchitect-Trainer-*-source.tar.gz` / `.zip`: full source at this tag
+          - GitHub also auto-generates `Source code (zip)` and `Source code (tar.gz)` from the tag
+
+          ## Not supported (and why)
+          - **x86 / 32-bit (all platforms)**: Python 3.9+ no longer ships 32-bit interpreters, and PyTorch 2.0+ has no 32-bit wheels.
+          - **arm32 / ARMv7 (all platforms)**: PyTorch has no arm32 wheels, and there are no native GitHub-hosted arm32 runners.
+          - **Windows arm64**: PyTorch does not publish Windows arm64 wheels yet.
+
+          Packaged builds use CPU-only PyTorch. For GPU training, install CUDA PyTorch locally and run `python main.py` from source.
+
+permissions:
+  contents: write
+
+jobs:
+  preflight:
+    name: Preflight
+    runs-on: ubuntu-latest
+    steps:
+      - name: Print support matrix
+        run: |
+          {
+            echo "### Supported builds"
+            echo ""
+            echo "| Platform | Arch | Runner |"
+            echo "|---|---|---|"
+            echo "| windows | x64 | windows-latest |"
+            echo "| linux | x64 | ubuntu-latest |"
+            echo "| linux | arm64 | ubuntu-24.04-arm |"
+            echo "| macos | x64 | macos-13 |"
+            echo "| macos | arm64 | macos-14 |"
+            echo ""
+            echo "### Not supported"
+            echo "- x86 / 32-bit: Python 3.9+ dropped 32-bit; PyTorch 2.0+ has no 32-bit wheels"
+            echo "- arm32 / ARMv7: PyTorch has no arm32 wheels; no native GitHub runners"
+            echo "- windows arm64: PyTorch has no Windows arm64 wheels"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.platform }}-${{ matrix.arch }}
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest,   platform: windows, arch: x64 }
+          - { os: ubuntu-latest,    platform: linux,   arch: x64 }
+          - { os: ubuntu-24.04-arm, platform: linux,   arch: arm64 }
+          - { os: macos-13,         platform: macos,   arch: x64 }
+          - { os: macos-14,         platform: macos,   arch: arm64 }
+          # --- Intentionally excluded. Enable only after upstream support appears. ---
+          # - { os: windows-latest, platform: windows, arch: x86 }    # no 32-bit Python / PyTorch
+          # - { os: ubuntu-latest,  platform: linux,   arch: x86 }    # no 32-bit Python / PyTorch
+          # - { os: windows-latest, platform: windows, arch: arm64 }  # no Windows arm64 PyTorch wheel
+          # - { os: ubuntu-latest,  platform: linux,   arch: arm32 }  # no arm32 PyTorch wheel / runner
+          # - { os: windows-latest, platform: windows, arch: arm32 }  # no arm32 PyTorch wheel / runner
+          # - { os: macos-14,       platform: macos,   arch: arm32 }  # no arm32 PyTorch wheel / runner
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify main.py exists
+        shell: bash
+        run: |
+          if [ ! -f "main.py" ]; then
+            echo "::error::main.py not found in repo root. Rename gui.py to main.py or update the workflow."
+            exit 1
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Linux system deps
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf tk-dev tcl-dev
+
+      - name: Install Python deps (x64)
+        if: matrix.arch == 'x64'
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          # CPU-only PyTorch: CUDA build exceeds the 2GB per-file Release limit.
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install tokenizers huggingface_hub datasets numpy nuitka
+
+      - name: Install Python deps (arm64)
+        if: matrix.arch == 'arm64'
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          # PyPI has aarch64 torch wheels; the PyTorch CPU index may lag.
+          pip install torch
+          pip install tokenizers huggingface_hub datasets numpy nuitka
+
+      - name: Build (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          python -m nuitka `
+            --standalone --onefile `
+            --windows-console-mode=disable `
+            --plugin-enable=tk-inter `
+            --include-package=tokenizers `
+            --include-package=huggingface_hub `
+            --include-package=datasets `
+            --output-dir=build `
+            --assume-yes-for-downloads `
+            main.py
+
+          $exe = Get-ChildItem build -Filter "*.exe" -File | Select-Object -First 1
+          if ($null -eq $exe) {
+            Write-Error "No .exe found in build/"
+            exit 1
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $outName = "dist/ZyncArchitect-Trainer-${{ matrix.platform }}_${{ matrix.arch }}.exe"
+          Move-Item $exe.FullName $outName
+          Get-Item $outName | Select-Object Name, Length
+
+      - name: Build (Linux/macOS)
+        if: matrix.platform != 'windows'
+        shell: bash
+        run: |
+          python -m nuitka \
+            --standalone --onefile \
+            --plugin-enable=tk-inter \
+            --include-package=tokenizers \
+            --include-package=huggingface_hub \
+            --include-package=datasets \
+            --output-dir=build \
+            --assume-yes-for-downloads \
+            main.py
+
+          echo "::group::Build output"
+          ls -la build/
+          echo "::endgroup::"
+
+          # Nuitka names the binary main.bin on Linux and main on macOS.
+          # Pick the largest regular file to be robust against naming drift.
+          BIN=$(find build -maxdepth 1 -type f -size +10M | head -n 1)
+          if [ -z "$BIN" ]; then
+            echo "::error::No executable found in build/ (nothing over 10MB)"
+            exit 1
+          fi
+          echo "Picked binary: $BIN ($(du -h "$BIN" | cut -f1))"
+
+          mkdir -p dist
+          chmod +x "$BIN"
+          tar -czf "dist/ZyncArchitect-Trainer-${{ matrix.platform }}_${{ matrix.arch }}.tar.gz" \
+            -C "$(dirname "$BIN")" "$(basename "$BIN")"
+          ls -lh "dist/ZyncArchitect-Trainer-${{ matrix.platform }}_${{ matrix.arch }}.tar.gz"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/*
+          retention-days: 30
+
+  release:
+    name: Create Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # git archive needs access to full history at HEAD
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: staging
+          merge-multiple: true   # auto-extracts; no nested zips
+
+      - name: Assemble release files
+        shell: bash
+        run: |
+          VER="${{ github.event.inputs.version }}"
+          mkdir -p release
+
+          # 1) Binaries from the build matrix
+          if compgen -G "staging/*" > /dev/null; then
+            cp staging/* release/
+          else
+            echo "::error::No build artifacts found in staging/"
+            exit 1
+          fi
+
+          # 2) Source archives built from the current tag (excludes .git)
+          git archive --format=tar.gz \
+            --prefix="ZyncArchitect-Trainer-${VER}/" \
+            -o "release/ZyncArchitect-Trainer-${VER}-source.tar.gz" HEAD
+
+          git archive --format=zip \
+            --prefix="ZyncArchitect-Trainer-${VER}/" \
+            -o "release/ZyncArchitect-Trainer-${VER}-source.zip" HEAD
+
+          echo "::group::Release files"
+          ls -lh release/
+          echo "::endgroup::"
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.version }}
+          name: ${{ github.event.inputs.version }}
+          body: ${{ github.event.inputs.notes }}
+          files: release/*
+          draft: false
+          prerelease: false
