@@ -67,7 +67,7 @@ jobs:
             echo "| linux | x64 | ubuntu-latest |"
             echo "| linux | arm64 | ubuntu-24.04-arm |"
             echo "| macos | x64 | macos-13 |"
-            echo "| macos | arm64 | macos-14 |"
+            echo "| macos | arm64 | macos-15 |"
             echo ""
             echo "### Not supported"
             echo "- x86 / 32-bit: Python 3.9+ dropped 32-bit; PyTorch 2.0+ has no 32-bit wheels"
@@ -88,14 +88,14 @@ jobs:
           - { os: ubuntu-latest,    platform: linux,   arch: x64 }
           - { os: ubuntu-24.04-arm, platform: linux,   arch: arm64 }
           - { os: macos-13,         platform: macos,   arch: x64 }
-          - { os: macos-14,         platform: macos,   arch: arm64 }
+          - { os: macos-15,         platform: macos,   arch: arm64 }
           # --- Intentionally excluded. Enable only after upstream support appears. ---
           # - { os: windows-latest, platform: windows, arch: x86 }    # no 32-bit Python / PyTorch
           # - { os: ubuntu-latest,  platform: linux,   arch: x86 }    # no 32-bit Python / PyTorch
           # - { os: windows-latest, platform: windows, arch: arm64 }  # no Windows arm64 PyTorch wheel
           # - { os: ubuntu-latest,  platform: linux,   arch: arm32 }  # no arm32 PyTorch wheel / runner
           # - { os: windows-latest, platform: windows, arch: arm32 }  # no arm32 PyTorch wheel / runner
-          # - { os: macos-14,       platform: macos,   arch: arm32 }  # no arm32 PyTorch wheel / runner
+          # - { os: macos-15,       platform: macos,   arch: arm32 }  # no arm32 PyTorch wheel / runner
 
     steps:
       - uses: actions/checkout@v4
