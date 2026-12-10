@@ -34,9 +34,15 @@ on:
           - **Windows arm64**: PyTorch does not publish Windows arm64 wheels yet.
 
           Packaged builds use CPU-only PyTorch. For GPU training, install CUDA PyTorch locally and run `python main.py` from source.
+      auto_retry:
+        description: 'Internal: set by the workflow itself when macOS artifacts are missing. Do not enable manually.'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+  actions: write   # needed to trigger a retry workflow
 
 jobs:
   preflight:
@@ -59,43 +65,35 @@ jobs:
       - name: Print support matrix
         run: |
           {
-            echo "### Supported builds"
+            echo "### Build mode: ${{ github.event.inputs.auto_retry == 'true' && 'macOS retry only' || 'full' }}"
             echo ""
             echo "| Platform | Arch | Runner |"
             echo "|---|---|---|"
             echo "| windows | x64 | windows-latest |"
             echo "| linux | x64 | ubuntu-latest |"
             echo "| linux | arm64 | ubuntu-24.04-arm |"
-            echo "| macos | x64 | macos-13 |"
+            echo "| macos | x64 | macos-15-intel |"
             echo "| macos | arm64 | macos-15 |"
-            echo ""
-            echo "### Not supported"
-            echo "- x86 / 32-bit: Python 3.9+ dropped 32-bit; PyTorch 2.0+ has no 32-bit wheels"
-            echo "- arm32 / ARMv7: PyTorch has no arm32 wheels; no native GitHub runners"
-            echo "- windows arm64: PyTorch has no Windows arm64 wheels"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build:
     name: Build ${{ matrix.platform }}-${{ matrix.arch }}
     needs: preflight
+    # On auto-retry, only macOS jobs run. Windows/Linux are skipped to save quota.
+    if: ${{ github.event.inputs.auto_retry != 'true' || matrix.platform == 'macos' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
+    continue-on-error: ${{ matrix.continue_on_error }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest,   platform: windows, arch: x64 }
-          - { os: ubuntu-latest,    platform: linux,   arch: x64 }
-          - { os: ubuntu-24.04-arm, platform: linux,   arch: arm64 }
-          - { os: macos-13,         platform: macos,   arch: x64 }
-          - { os: macos-15,         platform: macos,   arch: arm64 }
-          # --- Intentionally excluded. Enable only after upstream support appears. ---
-          # - { os: windows-latest, platform: windows, arch: x86 }    # no 32-bit Python / PyTorch
-          # - { os: ubuntu-latest,  platform: linux,   arch: x86 }    # no 32-bit Python / PyTorch
-          # - { os: windows-latest, platform: windows, arch: arm64 }  # no Windows arm64 PyTorch wheel
-          # - { os: ubuntu-latest,  platform: linux,   arch: arm32 }  # no arm32 PyTorch wheel / runner
-          # - { os: windows-latest, platform: windows, arch: arm32 }  # no arm32 PyTorch wheel / runner
-          # - { os: macos-15,       platform: macos,   arch: arm32 }  # no arm32 PyTorch wheel / runner
+          - { os: windows-latest,   platform: windows, arch: x64,   continue_on_error: false }
+          - { os: ubuntu-latest,    platform: linux,   arch: x64,   continue_on_error: false }
+          - { os: ubuntu-24.04-arm, platform: linux,   arch: arm64, continue_on_error: false }
+          # macOS runners are capacity-constrained. Failures here must not block release.
+          - { os: macos-15-intel,   platform: macos,   arch: x64,   continue_on_error: true }
+          - { os: macos-15,         platform: macos,   arch: arm64, continue_on_error: true }
 
     steps:
       - uses: actions/checkout@v4
@@ -103,7 +101,6 @@ jobs:
       - name: Normalize entry point to main.py
         shell: bash
         run: |
-          # The workflow builds main.py. If the repo uses gui.py, copy it first.
           if [ -f "main.py" ]; then
             echo "main.py already present."
           elif [ -f "gui.py" ]; then
@@ -118,8 +115,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          # No cache: the repo may not ship requirements.txt / pyproject.toml,
-          # which makes cache: 'pip' fail with "No file matched".
 
       - name: Install Linux system deps
         if: matrix.platform == 'linux'
@@ -132,7 +127,6 @@ jobs:
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          # CPU-only PyTorch: CUDA build exceeds the 2GB per-file Release limit.
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install tokenizers huggingface_hub datasets numpy nuitka
 
@@ -141,7 +135,6 @@ jobs:
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          # PyPI has aarch64 torch wheels; the PyTorch CPU index may lag.
           pip install torch
           pip install tokenizers huggingface_hub datasets numpy nuitka
 
@@ -153,6 +146,8 @@ jobs:
             --standalone --onefile `
             --windows-console-mode=disable `
             --plugin-enable=tk-inter `
+            --enable-plugin=dill-compat `
+            --module-parameter=torch-disable-jit=yes `
             --include-package=tokenizers `
             --include-package=huggingface_hub `
             --include-package=datasets `
@@ -177,6 +172,8 @@ jobs:
           python -m nuitka \
             --standalone --onefile \
             --plugin-enable=tk-inter \
+            --enable-plugin=dill-compat \
+            --module-parameter=torch-disable-jit=yes \
             --include-package=tokenizers \
             --include-package=huggingface_hub \
             --include-package=datasets \
@@ -188,8 +185,6 @@ jobs:
           ls -la build/
           echo "::endgroup::"
 
-          # Nuitka names the binary main.bin on Linux and main on macOS.
-          # Pick the largest regular file to be robust against naming drift.
           BIN=$(find build -maxdepth 1 -type f -size +10M | head -n 1)
           if [ -z "$BIN" ]; then
             echo "::error::No executable found in build/ (nothing over 10MB)"
@@ -204,6 +199,7 @@ jobs:
           ls -lh "dist/ZyncArchitect-Trainer-${{ matrix.platform }}_${{ matrix.arch }}.tar.gz"
 
       - name: Upload artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: build-${{ matrix.platform }}-${{ matrix.arch }}
@@ -213,33 +209,34 @@ jobs:
   release:
     name: Create Release
     needs: build
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0          # git archive needs access to full history at HEAD
+          fetch-depth: 0
 
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
           path: staging
-          merge-multiple: true   # auto-extracts; no nested zips
+          merge-multiple: true
+        continue-on-error: true
 
       - name: Assemble release files
+        id: assemble
         shell: bash
         run: |
           VER="${{ github.event.inputs.version }}"
           mkdir -p release
 
-          # 1) Binaries from the build matrix
           if compgen -G "staging/*" > /dev/null; then
-            cp staging/* release/
+            cp -f staging/* release/
+            echo "Copied $(ls staging | wc -l) build artifact(s) from staging/"
           else
-            echo "::error::No build artifacts found in staging/"
-            exit 1
+            echo "::warning::No build artifacts in staging/."
           fi
 
-          # 2) Source archives built from the current tag (excludes .git)
           git archive --format=tar.gz \
             --prefix="ZyncArchitect-Trainer-${VER}/" \
             -o "release/ZyncArchitect-Trainer-${VER}-source.tar.gz" HEAD
@@ -252,6 +249,19 @@ jobs:
           ls -lh release/
           echo "::endgroup::"
 
+          # Detect which macOS artifacts are present
+          HAS_MAC_X64=$(ls release/ | grep -c "macos_x64" || true)
+          HAS_MAC_ARM=$(ls release/ | grep -c "macos_arm64" || true)
+          echo "macos_x64 present: $HAS_MAC_X64"
+          echo "macos_arm64 present: $HAS_MAC_ARM"
+          echo "has_mac_x64=$HAS_MAC_X64" >> "$GITHUB_OUTPUT"
+          echo "has_mac_arm=$HAS_MAC_ARM" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$(ls -A release)" ]; then
+            echo "::error::release/ is empty, nothing to upload."
+            exit 1
+          fi
+
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -261,3 +271,25 @@ jobs:
           files: release/*
           draft: false
           prerelease: false
+
+      - name: Retry macOS if missing
+        if: >
+          always() &&
+          github.event.inputs.auto_retry != 'true' &&
+          (steps.assemble.outputs.has_mac_x64 == '0' || steps.assemble.outputs.has_mac_arm == '0')
+        uses: actions/github-script@v7
+        with:
+          script: |
+            core.warning('macOS artifacts missing; triggering an auto-retry (macOS only).');
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'build-release.yml',
+              ref: context.ref.replace('refs/heads/', ''),
+              inputs: {
+                version: '${{ github.event.inputs.version }}',
+                notes: '${{ github.event.inputs.notes }}',
+                auto_retry: 'true'
+              }
+            });
+            core.info('Auto-retry workflow dispatched.');
