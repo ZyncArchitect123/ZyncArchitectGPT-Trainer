@@ -15,7 +15,30 @@ For GPU users, install the CUDA build of PyTorch:
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/cu124
 ```
+## GPU acceleration
 
+GPU training is **only available when running from source**. The packaged
+executable (`ZyncArchitect-Trainer-*.exe` / `.tar.gz`) ships with a CPU-only
+build of PyTorch, so the "Use GPU" checkbox will be greyed out.
+
+To train with an NVIDIA GPU:
+
+1. Install Python 3.10–3.12
+2. Install the CUDA build of PyTorch:
+   ```bash
+   pip install torch --index-url https://download.pytorch.org/whl/cu124
+   ```
+3. Install the remaining dependencies:
+   ```bash
+   pip install tokenizers huggingface_hub datasets
+   ```
+4. Run from source:
+   ```bash
+   python main.py
+   ```
+
+The "Use GPU" checkbox will then be enabled and training will use CUDA
+with FP16 mixed precision.
 ## Usage
 
 ### Launch
