@@ -16,6 +16,29 @@ GPU 用户安装 CUDA 版 PyTorch：
 pip install torch --index-url https://download.pytorch.org/whl/cu124
 ```
 
+## GPU 加速
+
+GPU 训练**仅在从源码运行时可用**。打包好的可执行文件
+（`ZyncArchitect-Trainer-*.exe` / `.tar.gz`）内置的是 CPU 版 PyTorch，
+界面里的「使用 GPU」开关会处于灰色不可选状态。
+
+要用 NVIDIA GPU 训练：
+
+1. 安装 Python 3.10–3.12
+2. 安装 CUDA 版 PyTorch：
+   ```bash
+   pip install torch --index-url https://download.pytorch.org/whl/cu124
+   ```
+3. 安装其余依赖：
+   ```bash
+   pip install tokenizers huggingface_hub datasets
+   ```
+4. 从源码运行：
+   ```bash
+   python main.py
+   ```
+
+此时「使用 GPU」开关会变为可选，训练会启用 CUDA 和 FP16 混合精度。
 ## 使用方法
 
 ### 启动
