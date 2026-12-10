@@ -1,6 +1,6 @@
 # ZyncArchitect GPT Trainer
 
-[English](README.md) | [简体中文](README-zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md)
 
 A desktop tool for training a small chat model from scratch. The GUI bundles dataset download, model training, and chat inference into one workflow.
 
