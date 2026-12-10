@@ -42,14 +42,17 @@ on:
 
 permissions:
   contents: write
-  actions: write   # needed to trigger a retry workflow
+  actions: write
 
 jobs:
   preflight:
     name: Preflight
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
+
       - name: Detect entry point
         shell: bash
         run: |
@@ -62,6 +65,31 @@ jobs:
             exit 1
           fi
 
+      - name: Build matrix
+        id: matrix
+        shell: bash
+        run: |
+          AUTO_RETRY="${{ github.event.inputs.auto_retry }}"
+          if [ "$AUTO_RETRY" = "true" ]; then
+            echo "Mode: macOS-only retry"
+            MATRIX='{"include":[
+              {"os":"macos-15-intel","platform":"macos","arch":"x64","continue_on_error":true},
+              {"os":"macos-15","platform":"macos","arch":"arm64","continue_on_error":true}
+            ]}'
+          else
+            echo "Mode: full build"
+            MATRIX='{"include":[
+              {"os":"windows-latest","platform":"windows","arch":"x64","continue_on_error":false},
+              {"os":"ubuntu-latest","platform":"linux","arch":"x64","continue_on_error":false},
+              {"os":"ubuntu-24.04-arm","platform":"linux","arch":"arm64","continue_on_error":false},
+              {"os":"macos-15-intel","platform":"macos","arch":"x64","continue_on_error":true},
+              {"os":"macos-15","platform":"macos","arch":"arm64","continue_on_error":true}
+            ]}'
+          fi
+          # Compact the JSON to a single line (fromJSON handles whitespace, but be safe)
+          COMPACT=$(echo "$MATRIX" | tr -d '\n' | tr -s ' ')
+          echo "matrix=$COMPACT" >> "$GITHUB_OUTPUT"
+
       - name: Print support matrix
         run: |
           {
@@ -69,9 +97,11 @@ jobs:
             echo ""
             echo "| Platform | Arch | Runner |"
             echo "|---|---|---|"
-            echo "| windows | x64 | windows-latest |"
-            echo "| linux | x64 | ubuntu-latest |"
-            echo "| linux | arm64 | ubuntu-24.04-arm |"
+            if [ "${{ github.event.inputs.auto_retry }}" != "true" ]; then
+              echo "| windows | x64 | windows-latest |"
+              echo "| linux | x64 | ubuntu-latest |"
+              echo "| linux | arm64 | ubuntu-24.04-arm |"
+            fi
             echo "| macos | x64 | macos-15-intel |"
             echo "| macos | arm64 | macos-15 |"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -79,21 +109,12 @@ jobs:
   build:
     name: Build ${{ matrix.platform }}-${{ matrix.arch }}
     needs: preflight
-    # On auto-retry, only macOS jobs run. Windows/Linux are skipped to save quota.
-    if: ${{ github.event.inputs.auto_retry != 'true' || matrix.platform == 'macos' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     continue-on-error: ${{ matrix.continue_on_error }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { os: windows-latest,   platform: windows, arch: x64,   continue_on_error: false }
-          - { os: ubuntu-latest,    platform: linux,   arch: x64,   continue_on_error: false }
-          - { os: ubuntu-24.04-arm, platform: linux,   arch: arm64, continue_on_error: false }
-          # macOS runners are capacity-constrained. Failures here must not block release.
-          - { os: macos-15-intel,   platform: macos,   arch: x64,   continue_on_error: true }
-          - { os: macos-15,         platform: macos,   arch: arm64, continue_on_error: true }
+      matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@v4
@@ -249,7 +270,6 @@ jobs:
           ls -lh release/
           echo "::endgroup::"
 
-          # Detect which macOS artifacts are present
           HAS_MAC_X64=$(ls release/ | grep -c "macos_x64" || true)
           HAS_MAC_ARM=$(ls release/ | grep -c "macos_arm64" || true)
           echo "macos_x64 present: $HAS_MAC_X64"
