@@ -89,6 +89,31 @@ jobs:
           COMPACT=$(echo "$MATRIX" | tr -d '\n' | tr -s ' ')
           echo "matrix=$COMPACT" >> "$GITHUB_OUTPUT"
 
+      # Create the draft release up front. All build jobs append to it via
+      # softprops/action-gh-release, which is safe for concurrent writes.
+      # Reuse an existing draft if present (idempotent for auto_retry runs).
+      - name: Create or reuse draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="${{ github.event.inputs.version }}"
+          if gh release view "$VER" >/dev/null 2>&1; then
+            STATE=$(gh release view "$VER" --json isDraft --jq '.isDraft')
+            if [ "$STATE" = "true" ]; then
+              echo "Draft release $VER already exists, will append to it."
+            else
+              echo "::warning::Release $VER is already published; new assets will be appended to it."
+            fi
+          else
+            gh release create "$VER" \
+              --draft \
+              --title "$VER" \
+              --notes "Placeholder notes. Final notes set by the finalize job." \
+              --target "$GITHUB_SHA"
+            echo "Created draft release $VER."
+          fi
+
       - name: Print support matrix
         run: |
           {
@@ -135,6 +160,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/AppData/Local/pip/Cache
+            ~/Library/Caches/pip
+          key: pip-${{ runner.os }}-${{ matrix.arch }}-v1
+          restore-keys: |
+            pip-${{ runner.os }}-${{ matrix.arch }}-
 
       - name: Install Linux system deps
         if: matrix.platform == 'linux'
@@ -225,91 +261,94 @@ jobs:
             -C "$(dirname "$BIN")" "$(basename "$BIN")"
           ls -lh "dist/ZyncArchitect-Trainer-${{ matrix.platform }}_${{ matrix.arch }}.tar.gz"
 
-      - name: Upload artifact
+      # Direct upload: no artifact round-trip. softprops/action-gh-release
+      # appends files to an existing draft release; concurrent uploads from
+      # multiple jobs are serialized by GitHub and do not conflict.
+      - name: Upload to draft release
         if: success()
-        uses: actions/upload-artifact@v4
+        uses: softprops/action-gh-release@v2
         with:
-          name: build-${{ matrix.platform }}-${{ matrix.arch }}
-          path: dist/*
-          retention-days: 30
+          tag_name: ${{ github.event.inputs.version }}
+          files: dist/*
+          draft: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  release:
-    name: Create Release
+  finalize:
+    name: Finalize Release
     needs: build
     if: always() && !cancelled()
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Download all build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: staging
-          merge-multiple: true
-        continue-on-error: true
-
-      - name: Assemble release files
-        id: assemble
+      - name: Attach source archives
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VER="${{ github.event.inputs.version }}"
           mkdir -p release
-
-          if compgen -G "staging/*" > /dev/null; then
-            cp -f staging/* release/
-            echo "Copied $(ls staging | wc -l) build artifact(s) from staging/"
-          else
-            echo "::warning::No build artifacts in staging/."
-          fi
-
           git archive --format=tar.gz \
             --prefix="ZyncArchitect-Trainer-${VER}/" \
             -o "release/ZyncArchitect-Trainer-${VER}-source.tar.gz" HEAD
-
           git archive --format=zip \
             --prefix="ZyncArchitect-Trainer-${VER}/" \
             -o "release/ZyncArchitect-Trainer-${VER}-source.zip" HEAD
+          gh release upload "$VER" release/* --clobber
+          echo "Source archives attached to $VER."
 
-          echo "::group::Release files"
-          ls -lh release/
-          echo "::endgroup::"
+      - name: Inspect release assets
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="${{ github.event.inputs.version }}"
+          ASSETS=$(gh release view "$VER" --json assets --jq '.assets[].name')
+          echo "Assets:"
+          echo "$ASSETS"
 
-          HAS_MAC_X64=$(ls release/ | grep -c "macos_x64" || true)
-          HAS_MAC_ARM=$(ls release/ | grep -c "macos_arm64" || true)
-          echo "macos_x64 present: $HAS_MAC_X64"
-          echo "macos_arm64 present: $HAS_MAC_ARM"
-          echo "has_mac_x64=$HAS_MAC_X64" >> "$GITHUB_OUTPUT"
-          echo "has_mac_arm=$HAS_MAC_ARM" >> "$GITHUB_OUTPUT"
+          HAS_WIN=$(echo "$ASSETS" | grep -c "windows_x64" || true)
+          HAS_LNX_X=$(echo "$ASSETS" | grep -c "linux_x64" || true)
+          HAS_LNX_A=$(echo "$ASSETS" | grep -c "linux_arm64" || true)
+          HAS_MAC_X=$(echo "$ASSETS" | grep -c "macos_x64" || true)
+          HAS_MAC_A=$(echo "$ASSETS" | grep -c "macos_arm64" || true)
 
-          if [ -z "$(ls -A release)" ]; then
-            echo "::error::release/ is empty, nothing to upload."
-            exit 1
+          echo "windows_x64=$HAS_WIN"
+          echo "linux_x64=$HAS_LNX_X"
+          echo "linux_arm64=$HAS_LNX_A"
+          echo "macos_x64=$HAS_MAC_X"
+          echo "macos_arm64=$HAS_MAC_A"
+
+          # Core = Windows + both Linux. Missing any core asset means the
+          # release is fundamentally incomplete and must not be published.
+          if [ "$HAS_WIN" = "0" ] || [ "$HAS_LNX_X" = "0" ] || [ "$HAS_LNX_A" = "0" ]; then
+            echo "core_missing=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "core_missing=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.event.inputs.version }}
-          name: ${{ github.event.inputs.version }}
-          body: ${{ github.event.inputs.notes }}
-          files: release/*
-          draft: false
-          prerelease: false
+          if [ "$HAS_MAC_X" = "0" ] || [ "$HAS_MAC_A" = "0" ]; then
+            echo "mac_missing=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "mac_missing=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Retry macOS if missing
-        if: >
-          always() &&
-          github.event.inputs.auto_retry != 'true' &&
-          (steps.assemble.outputs.has_mac_x64 == '0' || steps.assemble.outputs.has_mac_arm == '0')
+      - name: Trigger macOS retry if needed
+        if: steps.check.outputs.mac_missing == 'true' && github.event.inputs.auto_retry != 'true'
         uses: actions/github-script@v7
         env:
           VERSION: ${{ github.event.inputs.version }}
           NOTES: ${{ github.event.inputs.notes }}
         with:
           script: |
-            core.warning('macOS artifacts missing; triggering an auto-retry (macOS only).');
+            core.warning('macOS artifacts missing; triggering macOS-only retry.');
             await github.rest.actions.createWorkflowDispatch({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -321,4 +360,26 @@ jobs:
                 auto_retry: 'true'
               }
             });
-            core.info('Auto-retry workflow dispatched.');
+            core.info('Retry dispatched. Draft release left unpublished.');
+
+      # Publish when core is complete AND (macOS complete OR this is
+      # the retry run, meaning macOS was given a second chance).
+      - name: Publish draft release
+        if: >
+          steps.check.outputs.core_missing == 'false' &&
+          (steps.check.outputs.mac_missing == 'false' || github.event.inputs.auto_retry == 'true')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="${{ github.event.inputs.version }}"
+          gh release edit "$VER" --draft=false --latest
+          echo "Published release $VER."
+
+      - name: Fail if core assets missing
+        if: steps.check.outputs.core_missing == 'true'
+        shell: bash
+        run: |
+          echo "::error::Core artifacts (windows_x64, linux_x64, linux_arm64) are missing."
+          echo "::error::Release ${{ github.event.inputs.version }} stays in draft state."
+          exit 1
