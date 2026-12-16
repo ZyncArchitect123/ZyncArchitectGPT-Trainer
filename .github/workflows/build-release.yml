@@ -1,48 +1,39 @@
 name: Build and Release (Multi-Platform, Multi-Arch)
 
+# 触发方式：手动运行（Actions -> Build and Release -> Run workflow）
+# 流程：preflight 校验版本与 tag -> 各平台并行构建并上传 artifact
+#      -> release 作业统一收口：建草稿、补资产、校验齐全后才发布
+# 关键点：发布永远只有一个出口，资产不全就停在草稿，不会出现"已发布但缺文件"。
+
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. v1.0.0). Used as the Git tag and Release title.'
+        description: '版本号，例如 v1.0.1。会作为 Git tag 和 Release 标题。'
         required: true
         type: string
       notes:
-        description: 'Release notes (Markdown). Shown on the GitHub Release page.'
+        description: 'Release 说明（Markdown）。留空则按实际产物自动生成。'
         required: false
         type: string
-        default: |
-          ## What's new
-          - 
-
-          ## Supported builds
-          | Platform | Arch | File | How to run |
-          |---|---|---|---|
-          | Windows | x64 | `ZyncArchitect-Trainer-windows_x64.exe` | Double-click |
-          | Linux | x64 | `ZyncArchitect-Trainer-linux_x64.tar.gz` | Extract, `./main*` |
-          | Linux | arm64 | `ZyncArchitect-Trainer-linux_arm64.tar.gz` | Extract, `./main*` |
-          | macOS | x64 | `ZyncArchitect-Trainer-macos_x64.tar.gz` | Extract, `./main*` |
-          | macOS | arm64 | `ZyncArchitect-Trainer-macos_arm64.tar.gz` | Extract, `./main*` |
-
-          ## Source code
-          - `ZyncArchitect-Trainer-*-source.tar.gz` / `.zip`: full source at this tag
-          - GitHub also auto-generates `Source code (zip)` and `Source code (tar.gz)` from the tag
-
-          ## Not supported (and why)
-          - **x86 / 32-bit (all platforms)**: Python 3.9+ no longer ships 32-bit interpreters, and PyTorch 2.0+ has no 32-bit wheels.
-          - **arm32 / ARMv7 (all platforms)**: PyTorch has no arm32 wheels, and there are no native GitHub-hosted arm32 runners.
-          - **Windows arm64**: PyTorch does not publish Windows arm64 wheels yet.
-
-          Packaged builds use CPU-only PyTorch. For GPU training, install CUDA PyTorch locally and run `python main.py` from source.
-      auto_retry:
-        description: 'Internal: set by the workflow itself when macOS artifacts are missing. Do not enable manually.'
+        default: ''
+      include_macos:
+        description: '同时构建 macOS（x64 + arm64）。关闭可显著缩短总时长。'
         required: false
         type: boolean
-        default: false
+        default: true
+      publish:
+        description: '资产齐全后自动发布（取消勾选则只留草稿）'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
-  actions: write
+
+concurrency:
+  group: build-release-${{ github.event.inputs.version }}
+  cancel-in-progress: false
 
 jobs:
   preflight:
@@ -50,92 +41,94 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Validate version and tag
+        id: version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RAW_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          V="$(printf '%s' "$RAW_VERSION" | tr -d '[:space:]')"
+          if ! printf '%s' "$V" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'; then
+            echo "::error::版本号 '$V' 不合法，应形如 v1.2.3"
+            exit 1
+          fi
+
+          # 同一个 tag 必须指向本次构建的提交，否则资产与源码会对不上
+          if git rev-parse -q --verify "refs/tags/$V" >/dev/null 2>&1; then
+            TAG_SHA="$(git rev-parse "refs/tags/$V^{commit}")"
+            if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+              echo "::error::tag $V 已指向 ${TAG_SHA:0:7}，而本次构建的是 ${GITHUB_SHA:0:7}。"
+              echo "::error::请换一个新版本号（例如 v1.0.1），不要复用旧 tag。"
+              exit 1
+            fi
+          fi
+
+          # 已发布的 release 不允许再往里补文件（否则会一直处于"公开但缺资产"的状态）
+          if gh release view "$V" >/dev/null 2>&1; then
+            IS_DRAFT="$(gh release view "$V" --json isDraft --jq '.isDraft')"
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "::error::$V 已经是一个公开的 Release，不能再往上面追加资产。"
+              echo "::error::如果它缺文件，请先在页面把它转回草稿或删除，然后用新版本号重新发布。"
+              exit 1
+            fi
+            echo "发现已有草稿 Release $V，将复用并覆盖同名资产。"
+          else
+            echo "Release $V 尚不存在，稍后创建草稿。"
+          fi
+
+          echo "version=$V" >> "$GITHUB_OUTPUT"
 
       - name: Detect entry point
         shell: bash
         run: |
           if [ -f "main.py" ]; then
-            echo "Entry point: main.py"
+            echo "入口：main.py"
           elif [ -f "gui.py" ]; then
-            echo "Entry point: gui.py (will be copied to main.py during build)"
+            echo "入口：gui.py（构建时复制为 main.py）"
           else
-            echo "::error::Neither main.py nor gui.py found in repo root."
+            echo "::error::仓库根目录既没有 main.py 也没有 gui.py"
             exit 1
           fi
 
       - name: Build matrix
         id: matrix
         shell: bash
-        run: |
-          AUTO_RETRY="${{ github.event.inputs.auto_retry }}"
-          if [ "$AUTO_RETRY" = "true" ]; then
-            echo "Mode: macOS-only retry"
-            MATRIX='{"include":[
-              {"os":"macos-15-intel","platform":"macos","arch":"x64","continue_on_error":true},
-              {"os":"macos-15","platform":"macos","arch":"arm64","continue_on_error":true}
-            ]}'
-          else
-            echo "Mode: full build"
-            MATRIX='{"include":[
-              {"os":"windows-latest","platform":"windows","arch":"x64","continue_on_error":false},
-              {"os":"ubuntu-latest","platform":"linux","arch":"x64","continue_on_error":false},
-              {"os":"ubuntu-24.04-arm","platform":"linux","arch":"arm64","continue_on_error":false},
-              {"os":"macos-15-intel","platform":"macos","arch":"x64","continue_on_error":true},
-              {"os":"macos-15","platform":"macos","arch":"arm64","continue_on_error":true}
-            ]}'
-          fi
-          COMPACT=$(echo "$MATRIX" | tr -d '\n' | tr -s ' ')
-          echo "matrix=$COMPACT" >> "$GITHUB_OUTPUT"
-
-      # Create the draft release up front. All build jobs append to it via
-      # softprops/action-gh-release, which is safe for concurrent writes.
-      # Reuse an existing draft if present (idempotent for auto_retry runs).
-      - name: Create or reuse draft release
-        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INCLUDE_MACOS: ${{ github.event.inputs.include_macos }}
         run: |
-          VER="${{ github.event.inputs.version }}"
-          if gh release view "$VER" >/dev/null 2>&1; then
-            STATE=$(gh release view "$VER" --json isDraft --jq '.isDraft')
-            if [ "$STATE" = "true" ]; then
-              echo "Draft release $VER already exists, will append to it."
-            else
-              echo "::warning::Release $VER is already published; new assets will be appended to it."
-            fi
+          CORE='[
+            {"os":"windows-latest","platform":"windows","arch":"x64","required":true},
+            {"os":"ubuntu-latest","platform":"linux","arch":"x64","required":true},
+            {"os":"ubuntu-24.04-arm","platform":"linux","arch":"arm64","required":true}
+          ]'
+          MAC='[
+            {"os":"macos-15-intel","platform":"macos","arch":"x64","required":false},
+            {"os":"macos-14","platform":"macos","arch":"arm64","required":false}
+          ]'
+          if [ "$INCLUDE_MACOS" = "true" ]; then
+            MATRIX="$(jq -cn --argjson a "$CORE" --argjson b "$MAC" '{include: ($a + $b)}')"
           else
-            gh release create "$VER" \
-              --draft \
-              --title "$VER" \
-              --notes "Placeholder notes. Final notes set by the finalize job." \
-              --target "$GITHUB_SHA"
-            echo "Created draft release $VER."
+            MATRIX="$(jq -cn --argjson a "$CORE" '{include: $a}')"
           fi
-
-      - name: Print support matrix
-        run: |
-          {
-            echo "### Build mode: ${{ github.event.inputs.auto_retry == 'true' && 'macOS retry only' || 'full' }}"
-            echo ""
-            echo "| Platform | Arch | Runner |"
-            echo "|---|---|---|"
-            if [ "${{ github.event.inputs.auto_retry }}" != "true" ]; then
-              echo "| windows | x64 | windows-latest |"
-              echo "| linux | x64 | ubuntu-latest |"
-              echo "| linux | arm64 | ubuntu-24.04-arm |"
-            fi
-            echo "| macos | x64 | macos-15-intel |"
-            echo "| macos | arm64 | macos-15 |"
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "构建矩阵：$MATRIX"
 
   build:
     name: Build ${{ matrix.platform }}-${{ matrix.arch }}
     needs: preflight
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
-    continue-on-error: ${{ matrix.continue_on_error }}
+    # Windows + PyTorch + Nuitka onefile 耗时最长，给足余量
+    timeout-minutes: 240
+    # 可选项（macOS）失败不拖垮整条流水线；必需项失败整条失败
+    continue-on-error: ${{ !matrix.required }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
@@ -147,56 +140,54 @@ jobs:
         shell: bash
         run: |
           if [ -f "main.py" ]; then
-            echo "main.py already present."
+            echo "main.py 已存在"
           elif [ -f "gui.py" ]; then
             cp gui.py main.py
-            echo "Copied gui.py -> main.py"
+            echo "已复制 gui.py -> main.py"
           else
-            echo "::error::Neither main.py nor gui.py found in repo root."
+            echo "::error::找不到入口文件"
             exit 1
           fi
-          ls -la main.py
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Cache pip downloads
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/pip
-            ~/AppData/Local/pip/Cache
-            ~/Library/Caches/pip
-          key: pip-${{ runner.os }}-${{ matrix.arch }}-v1
-          restore-keys: |
-            pip-${{ runner.os }}-${{ matrix.arch }}-
-
-      - name: Install Linux system deps
+      - name: Free disk space (Linux)
         if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Install system deps (Linux)
+        if: matrix.platform == 'linux'
+        shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y patchelf tk-dev tcl-dev
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            # Nuitka --clang 需要 clang 与 lld，arm64 镜像上默认没有
+            sudo apt-get install -y clang lld
+            clang --version
+          fi
 
-      - name: Install Python deps (x64)
-        if: matrix.arch == 'x64'
+      - name: Install Python deps
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install tokenizers huggingface_hub datasets numpy nuitka
-
-      - name: Install Python deps (arm64)
-        if: matrix.arch == 'arm64'
-        shell: bash
-        run: |
-          python -m pip install --upgrade pip
-          pip install torch
-          pip install tokenizers huggingface_hub datasets numpy nuitka
+          # 一律装 CPU 版 torch：arm64 上直接 pip install torch 会拉进 CUDA 库，
+          # 打包后 strip 会失败，包也会白胖好几 GB。
+          pip install torch --index-url https://download.pytorch.org/whl/cpu \
+            || pip install torch
+          # dill 是 --enable-plugin=dill-compat 的依赖，必须显式装上
+          pip install tokenizers huggingface_hub datasets numpy dill nuitka ordered-set zstandard
 
       - name: Build (Windows)
         if: matrix.platform == 'windows'
         shell: pwsh
+        timeout-minutes: 200
         run: |
           python -m nuitka `
             --standalone --onefile `
@@ -204,31 +195,39 @@ jobs:
             --plugin-enable=tk-inter `
             --enable-plugin=dill-compat `
             --module-parameter=torch-disable-jit=yes `
-            --low-memory `
+            --nofollow-import-to=sympy `
+            --nofollow-import-to=torch.test `
+            --nofollow-import-to=matplotlib `
+            --nofollow-import-to=pytest `
             --include-package=tokenizers `
             --include-package=huggingface_hub `
             --include-package=datasets `
             --output-dir=build `
             --assume-yes-for-downloads `
+            --remove-output `
             main.py
 
-          $exe = Get-ChildItem build -Filter "*.exe" -File | Select-Object -First 1
+          $exe = Get-ChildItem build -Filter "*.exe" -File |
+                 Where-Object { $_.Length -gt 1MB } |
+                 Sort-Object Length -Descending |
+                 Select-Object -First 1
           if ($null -eq $exe) {
-            Write-Error "No .exe found in build/"
+            Write-Error "build/ 下没有找到可执行文件"
             exit 1
           }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $outName = "dist/ZyncArchitect-Trainer-${{ matrix.platform }}_${{ matrix.arch }}.exe"
-          Move-Item $exe.FullName $outName
-          Get-Item $outName | Select-Object Name, Length
+          $out = "dist/ZyncArchitect-Trainer-windows_x64.exe"
+          Move-Item $exe.FullName $out -Force
+          Get-Item $out | Select-Object Name, Length
 
       - name: Build (Linux/macOS)
         if: matrix.platform != 'windows'
         shell: bash
+        timeout-minutes: 200
         run: |
-          CLANG_FLAG=""
+          EXTRA=""
           if [ "${{ matrix.platform }}" = "linux" ] && [ "${{ matrix.arch }}" = "arm64" ]; then
-            CLANG_FLAG="--clang"
+            EXTRA="--clang"
           fi
 
           python -m nuitka \
@@ -236,24 +235,28 @@ jobs:
             --plugin-enable=tk-inter \
             --enable-plugin=dill-compat \
             --module-parameter=torch-disable-jit=yes \
-            $CLANG_FLAG \
+            $EXTRA \
+            --nofollow-import-to=sympy \
+            --nofollow-import-to=torch.test \
+            --nofollow-import-to=matplotlib \
+            --nofollow-import-to=pytest \
             --include-package=tokenizers \
             --include-package=huggingface_hub \
             --include-package=datasets \
             --output-dir=build \
             --assume-yes-for-downloads \
-            main.py
+            --remove-output \
+            main.py 2>&1 | tee nuitka-build.log
 
-          echo "::group::Build output"
+          echo "::group::build 目录"
           ls -la build/
           echo "::endgroup::"
 
-          BIN=$(find build -maxdepth 1 -type f -size +10M | head -n 1)
+          BIN="$(find build -maxdepth 1 -type f -size +10M | head -n 1)"
           if [ -z "$BIN" ]; then
-            echo "::error::No executable found in build/ (nothing over 10MB)"
+            echo "::error::build/ 下没有超过 10MB 的可执行文件"
             exit 1
           fi
-          echo "Picked binary: $BIN ($(du -h "$BIN" | cut -f1))"
 
           mkdir -p dist
           chmod +x "$BIN"
@@ -261,125 +264,160 @@ jobs:
             -C "$(dirname "$BIN")" "$(basename "$BIN")"
           ls -lh "dist/ZyncArchitect-Trainer-${{ matrix.platform }}_${{ matrix.arch }}.tar.gz"
 
-      # Direct upload: no artifact round-trip. softprops/action-gh-release
-      # appends files to an existing draft release; concurrent uploads from
-      # multiple jobs are serialized by GitHub and do not conflict.
-      - name: Upload to draft release
+      - name: Upload build artifact
         if: success()
-        uses: softprops/action-gh-release@v2
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ github.event.inputs.version }}
-          files: dist/*
-          draft: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: ${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
 
-  finalize:
-    name: Finalize Release
-    needs: build
+  release:
+    name: Assemble and Publish
+    needs: [preflight, build]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
 
-      - name: Attach source archives
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          VER="${{ github.event.inputs.version }}"
-          mkdir -p release
-          git archive --format=tar.gz \
-            --prefix="ZyncArchitect-Trainer-${VER}/" \
-            -o "release/ZyncArchitect-Trainer-${VER}-source.tar.gz" HEAD
-          git archive --format=zip \
-            --prefix="ZyncArchitect-Trainer-${VER}/" \
-            -o "release/ZyncArchitect-Trainer-${VER}-source.zip" HEAD
-          gh release upload "$VER" release/* --clobber
-          echo "Source archives attached to $VER."
-
-      - name: Inspect release assets
-        id: check
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          VER="${{ github.event.inputs.version }}"
-          ASSETS=$(gh release view "$VER" --json assets --jq '.assets[].name')
-          echo "Assets:"
-          echo "$ASSETS"
-
-          HAS_WIN=$(echo "$ASSETS" | grep -c "windows_x64" || true)
-          HAS_LNX_X=$(echo "$ASSETS" | grep -c "linux_x64" || true)
-          HAS_LNX_A=$(echo "$ASSETS" | grep -c "linux_arm64" || true)
-          HAS_MAC_X=$(echo "$ASSETS" | grep -c "macos_x64" || true)
-          HAS_MAC_A=$(echo "$ASSETS" | grep -c "macos_arm64" || true)
-
-          echo "windows_x64=$HAS_WIN"
-          echo "linux_x64=$HAS_LNX_X"
-          echo "linux_arm64=$HAS_LNX_A"
-          echo "macos_x64=$HAS_MAC_X"
-          echo "macos_arm64=$HAS_MAC_A"
-
-          # Core = Windows + both Linux. Missing any core asset means the
-          # release is fundamentally incomplete and must not be published.
-          if [ "$HAS_WIN" = "0" ] || [ "$HAS_LNX_X" = "0" ] || [ "$HAS_LNX_A" = "0" ]; then
-            echo "core_missing=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "core_missing=false" >> "$GITHUB_OUTPUT"
-          fi
-
-          if [ "$HAS_MAC_X" = "0" ] || [ "$HAS_MAC_A" = "0" ]; then
-            echo "mac_missing=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "mac_missing=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Trigger macOS retry if needed
-        if: steps.check.outputs.mac_missing == 'true' && github.event.inputs.auto_retry != 'true'
-        uses: actions/github-script@v7
-        env:
-          VERSION: ${{ github.event.inputs.version }}
-          NOTES: ${{ github.event.inputs.notes }}
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
         with:
-          script: |
-            core.warning('macOS artifacts missing; triggering macOS-only retry.');
-            await github.rest.actions.createWorkflowDispatch({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              workflow_id: 'build-release.yml',
-              ref: context.ref.replace('refs/heads/', ''),
-              inputs: {
-                version: process.env.VERSION,
-                notes: process.env.NOTES,
-                auto_retry: 'true'
-              }
-            });
-            core.info('Retry dispatched. Draft release left unpublished.');
+          path: dist
+          merge-multiple: true
+        continue-on-error: true
 
-      # Publish when core is complete AND (macOS complete OR this is
-      # the retry run, meaning macOS was given a second chance).
-      - name: Publish draft release
-        if: >
-          steps.check.outputs.core_missing == 'false' &&
-          (steps.check.outputs.mac_missing == 'false' || github.event.inputs.auto_retry == 'true')
+      - name: Collect source archives
+        shell: bash
+        env:
+          VER: ${{ needs.preflight.outputs.version }}
+        run: |
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="ZyncArchitect-Trainer-${VER}/" \
+            -o "dist/ZyncArchitect-Trainer-${VER}-source.tar.gz" HEAD
+          git archive --format=zip --prefix="ZyncArchitect-Trainer-${VER}/" \
+            -o "dist/ZyncArchitect-Trainer-${VER}-source.zip" HEAD
+          echo "=== 待发布资产 ==="
+          ls -lh dist
+
+      - name: Create or reuse draft release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ needs.preflight.outputs.version }}
         run: |
-          VER="${{ github.event.inputs.version }}"
-          gh release edit "$VER" --draft=false --latest
-          echo "Published release $VER."
+          if gh release view "$VER" >/dev/null 2>&1; then
+            echo "复用草稿 Release $VER"
+          else
+            gh release create "$VER" --draft --title "$VER" \
+              --notes "Building…" --target "$GITHUB_SHA"
+            echo "已创建草稿 Release $VER"
+          fi
 
-      - name: Fail if core assets missing
-        if: steps.check.outputs.core_missing == 'true'
+      - name: Upload assets to draft release
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ needs.preflight.outputs.version }}
         run: |
-          echo "::error::Core artifacts (windows_x64, linux_x64, linux_arm64) are missing."
-          echo "::error::Release ${{ github.event.inputs.version }} stays in draft state."
+          gh release upload "$VER" dist/* --clobber
+          gh release view "$VER" --json assets --jq '.assets[].name'
+
+      - name: Write release notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ needs.preflight.outputs.version }}
+          NOTES: ${{ github.event.inputs.notes }}
+        run: |
+          ASSETS="$(ls dist)"
+          if [ -n "$NOTES" ]; then
+            printf '%s\n' "$NOTES" > notes.md
+          else
+            {
+              echo "## 本次构建的下载文件"
+              echo ""
+              echo "| 平台 | 架构 | 文件 | 运行方式 |"
+              echo "|---|---|---|---|"
+              if printf '%s\n' "$ASSETS" | grep -q 'windows_x64'; then
+                echo "| Windows | x64 | \`ZyncArchitect-Trainer-windows_x64.exe\` | 双击运行 |"
+              fi
+              if printf '%s\n' "$ASSETS" | grep -q 'linux_x64'; then
+                echo "| Linux | x64 | \`ZyncArchitect-Trainer-linux_x64.tar.gz\` | 解压后运行 \`./main*\` |"
+              fi
+              if printf '%s\n' "$ASSETS" | grep -q 'linux_arm64'; then
+                echo "| Linux | arm64 | \`ZyncArchitect-Trainer-linux_arm64.tar.gz\` | 解压后运行 \`./main*\` |"
+              fi
+              if printf '%s\n' "$ASSETS" | grep -q 'macos_x64'; then
+                echo "| macOS | x64 | \`ZyncArchitect-Trainer-macos_x64.tar.gz\` | 解压后运行 \`./main*\` |"
+              fi
+              if printf '%s\n' "$ASSETS" | grep -q 'macos_arm64'; then
+                echo "| macOS | arm64 | \`ZyncArchitect-Trainer-macos_arm64.tar.gz\` | 解压后运行 \`./main*\` |"
+              fi
+              echo ""
+              echo "本页只列出实际存在的文件；此外还有源码包（\`-source.tar.gz\` / \`.zip\`）。"
+              echo ""
+              echo "打包版内置 CPU 版 PyTorch。需要 GPU 训练请安装 CUDA 版 PyTorch 并从源码运行 \`python main.py\`。"
+            } > notes.md
+          fi
+          gh release edit "$VER" --notes-file notes.md
+          cat notes.md
+
+      - name: Verify required assets
+        id: verify
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ needs.preflight.outputs.version }}
+        run: |
+          ASSETS="$(gh release view "$VER" --json assets --jq '.assets[].name')"
+          MISSING=""
+          for K in windows_x64 linux_x64 linux_arm64; do
+            if ! printf '%s\n' "$ASSETS" | grep -q "$K"; then
+              MISSING="$MISSING $K"
+            fi
+          done
+          if [ -n "$MISSING" ]; then
+            echo "missing=true" >> "$GITHUB_OUTPUT"
+            echo "::error::缺少必需资产:$MISSING"
+          else
+            echo "missing=false" >> "$GITHUB_OUTPUT"
+          fi
+          {
+            echo "### Release $VER"
+            echo ""
+            echo "| 资产 | 状态 |"
+            echo "|---|---|"
+            printf '%s\n' "$ASSETS" | while read -r a; do echo "| \`$a\` | ✅ |"; done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish release
+        if: steps.verify.outputs.missing == 'false' && github.event.inputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ needs.preflight.outputs.version }}
+        run: |
+          gh release edit "$VER" --draft=false --latest
+          echo "已发布 $VER"
+
+      - name: Keep draft and fail
+        if: steps.verify.outputs.missing == 'true'
+        shell: bash
+        env:
+          VER: ${{ needs.preflight.outputs.version }}
+        run: |
+          echo "::error::必需资产不全，$VER 保持草稿状态，不会被用户看到。"
+          echo "::error::请查看上面失败的构建作业日志，修复后重新运行本工作流。"
           exit 1
+
+      - name: Keep draft (publish disabled)
+        if: steps.verify.outputs.missing == 'false' && github.event.inputs.publish != 'true'
+        shell: bash
+        env:
+          VER: ${{ needs.preflight.outputs.version }}
+        run: echo "::notice::$VER 资产齐全，但未勾选自动发布，保持草稿。请到 Releases 页面手动发布。"
