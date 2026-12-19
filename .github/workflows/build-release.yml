@@ -186,6 +186,9 @@ jobs:
 
       - name: Patch torch for Nuitka (__code__ workaround)
         shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: '1'
         run: python .github/scripts/patch_torch_nuitka.py
 
       - name: Build (Windows)
