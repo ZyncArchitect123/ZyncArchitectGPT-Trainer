@@ -44,7 +44,7 @@ GPU 训练**仅在从源码运行时可用**。打包好的可执行文件
 ### 启动
 
 ```bash
-python gui.py
+python main.py
 ```
 
 ### 第一步：准备数据
