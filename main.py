@@ -70,8 +70,15 @@ except ImportError:
 
 try:
     from datasets import load_dataset
+    try:
+        # datasets>=2.14 才有这两个元数据接口，缺失时下面会退回默认名字
+        from datasets import get_dataset_config_names, get_dataset_split_names
+        DATASETS_META_OK = True
+    except Exception:
+        DATASETS_META_OK = False
     DATASETS_OK = True
 except ImportError:
+    DATASETS_META_OK = False
     DATASETS_OK = False
 
 
@@ -1196,26 +1203,106 @@ def _try_extract_pairs_from_dict(ex):
     return []
 
 
+PREFERRED_TRAIN_SPLITS = ("train", "train_sft", "train_0", "train1", "training")
+FALLBACK_SPLITS = ("train", "train_sft", "validation", "valid", "dev", "test_sft", "test")
+
+
+def _pick_split_candidates(available):
+    """按优先级给出要尝试的 split 名。
+
+    很多数据集没有 train/validation，而是 train_sft/test_sft 这种命名；
+    所以先看数据集实际有哪些 split，再决定试哪些，避免硬编码报
+    ValueError: Unknown split "train"。
+    """
+    names = [str(s) for s in (available or [])]
+    ordered = []
+
+    def push(name):
+        if name and name not in ordered:
+            ordered.append(name)
+
+    for name in PREFERRED_TRAIN_SPLITS:
+        if not names or name in names:
+            push(name)
+
+    for name in names:
+        if "train" in name.lower():
+            push(name)
+
+    for name in names:
+        push(name)
+
+    if not ordered:
+        for name in FALLBACK_SPLITS:
+            push(name)
+
+    return ordered
+
+
+def _dataset_config_splits(dataset_id, log):
+    """查数据集实际存在的 (配置, split) 组合，查不到就返回空列表。"""
+    if not DATASETS_META_OK:
+        return []
+
+    configs = [None]
+    try:
+        found = list(get_dataset_config_names(dataset_id))
+        if found:
+            configs = [None] + found[:5]
+            log("[download] 配置：" + ", ".join(found[:5]))
+    except Exception as e:
+        log("[download] 无法枚举配置：%s: %s" % (type(e).__name__, e))
+
+    plans = []
+    for cfg in configs:
+        try:
+            splits = list(get_dataset_split_names(dataset_id, cfg))
+        except Exception:
+            continue
+        if splits:
+            log("[download] 配置 %s 的 split：%s" % (cfg or "(默认)", ", ".join(splits)))
+            plans.append((cfg, splits))
+    return plans
+
+
 def download_and_convert_dataset(dataset_id, output_path, log):
     if not DATASETS_OK:
         raise RuntimeError("datasets is not installed. Run: pip install datasets")
 
     log(f"[download] Loading {dataset_id} ...")
+
+    plans = [(cfg, _pick_split_candidates(splits))
+             for cfg, splits in _dataset_config_splits(dataset_id, log)]
+    # 兜底：元数据接口不可用时，直接按常见 split 名试
+    plans.append((None, list(FALLBACK_SPLITS)))
+
     ds = None
     last_err = None
-    for split in ["train", "validation"]:
-        try:
-            ds = load_dataset(dataset_id, split=split)
-            log(f"[download] {split}: {len(ds)} rows")
+    tried = []
+    for cfg, candidates in plans:
+        for split in candidates:
+            label = f"{cfg}/{split}" if cfg else split
+            if label in tried:
+                continue
+            tried.append(label)
+            try:
+                kwargs = {"split": split}
+                if cfg:
+                    kwargs["name"] = cfg
+                ds = load_dataset(dataset_id, **kwargs)
+                log(f"[download] {label}: {len(ds)} rows")
+                break
+            except Exception as e:
+                last_err = e
+                log(f"[download] {label} failed: {type(e).__name__}: {e}")
+        if ds is not None:
             break
-        except Exception as e:
-            last_err = e
-            log(f"[download] {split} failed: {type(e).__name__}: {e}")
-            continue
+
     if ds is None:
         raise RuntimeError(
             f"Failed to load {dataset_id}.\n"
-            f"Possible causes: network restrictions, gated dataset, or no train/validation split.\n"
+            f"Possible causes: network restrictions, gated dataset, or no usable split.\n"
+            f"Tried: {', '.join(tried)}\n"
             f"Original error: {type(last_err).__name__}: {last_err}"
         )
 
