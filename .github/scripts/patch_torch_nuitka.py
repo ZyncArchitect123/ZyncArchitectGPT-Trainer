@@ -19,6 +19,14 @@ import pathlib
 import re
 import sys
 
+# Windows 的 Actions runner 控制台默认 cp1252，打印中文会 UnicodeEncodeError，
+# 这里强制按 UTF-8 输出，避免补丁明明生效了却因为一句日志把构建搞挂。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 
 EARLY_RETURN = (
     "    # --- nuitka-shim: Nuitka 下函数不支持改写 __code__，这里直接跳过 ---\n"
