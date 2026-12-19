@@ -44,7 +44,7 @@ with FP16 mixed precision.
 ### Launch
 
 ```bash
-python gui.py
+python main.py
 ```
 
 ### Step 1: Prepare data
