@@ -17,15 +17,50 @@ from tkinter import ttk, filedialog, messagebox, scrolledtext
 from functools import partial
 from collections import Counter
 
+# ============================================================
+# 启动自检：打包后没有控制台，未捕获的异常会让程序"双击没反应"。
+# 这里把崩溃信息写进日志文件并弹窗，避免静默退出、无从诊断。
+# ============================================================
+def _crash_log_path():
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "ZyncArchitect-Trainer", "crash.log")
+
+
+def _log_crash(exc_type, exc_value, exc_tb):
+    path = _crash_log_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("\n===== %s =====\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+            traceback.print_exception(exc_type, exc_value, exc_tb, file=fh)
+    except Exception:
+        path = "(日志写入失败)"
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror(
+            "启动失败",
+            "程序遇到错误，无法正常启动：\n\n%s: %s\n\n详细信息已写入：\n%s"
+            % (exc_type.__name__, exc_value, path),
+        )
+        root.destroy()
+    except Exception:
+        pass
+
+
+sys.excepthook = _log_crash
+
 try:
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
     from tokenizers import Tokenizer, models, pre_tokenizers
     TORCH_OK = True
-except ImportError as e:
+except Exception as e:
+    # 打包环境可能抛 RuntimeError 之类（不只是 ImportError），
+    # 一律降级处理，保证界面能起来并把原因显示出来。
     TORCH_OK = False
-    IMPORT_ERROR = str(e)
+    IMPORT_ERROR = "%s: %s" % (type(e).__name__, e)
 
 try:
     from huggingface_hub import HfApi
@@ -1904,5 +1939,9 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
-    app = App()
-    app.mainloop()
+    try:
+        app = App()
+        app.mainloop()
+    except Exception:
+        _log_crash(*sys.exc_info())
+        raise
