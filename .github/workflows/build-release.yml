@@ -184,6 +184,10 @@ jobs:
           # dill 是 --enable-plugin=dill-compat 的依赖，必须显式装上
           pip install tokenizers huggingface_hub datasets numpy dill nuitka ordered-set zstandard
 
+      - name: Patch torch for Nuitka (__code__ workaround)
+        shell: bash
+        run: python .github/scripts/patch_torch_nuitka.py
+
       - name: Build (Windows)
         if: matrix.platform == 'windows'
         shell: pwsh
